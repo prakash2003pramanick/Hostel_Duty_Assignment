@@ -30,6 +30,6 @@ mongoose.connect(process.env.MONGO_URI, {
   .then(() => console.log('MongoDB connected ✅'))
   .catch(err => console.error('MongoDB error:', err));
 
-app.listen(5000, () => {
-  console.log('Server running on http://localhost:5000');
+app.listen(process.env.PORT || 5000, () => {
+  console.log(`Server running on http://localhost:${process.env.PORT || 5000} 🚀`);
 });

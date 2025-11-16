@@ -3,14 +3,14 @@ const express = require("express");
 const router = express.Router();
 const upload = require("../utils/upload");
 const { addEmployeesFromExcel } = require("../controllers/addEmployeesFromExcel");
-const { assignDuties, assignDutiesManually } = require("../controllers/assignDutyController");
+const { assignDuties } = require("../controllers/assignDutyController");
 const { generateFacultyDutyReport, generateFacultyDutyFrequency } = require("../controllers/dutyReport");
 const { updateSettings, getSettings } = require("../controllers/updateSettings");
 const { updateHostel } = require("../controllers/hostelController");
 const { updateFaculty } = require("../controllers/facultyController");
 const { addOrUpdateHostelManually } = require("../controllers/addOrUpdateHostelController");
 const { addOrUpdateGroupManually } = require("../controllers/addOrUpdateGroupController");
-
+const { assignDutiesManually } = require("../controllers/assignDutyManually");
 // Example controller
 router.post("/hoste/add-or-update-manually", addOrUpdateHostelManually);
 router.post("/group/add-or-update-manually", addOrUpdateGroupManually);

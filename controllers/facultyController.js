@@ -18,7 +18,7 @@ const updateFaculty = async (req, res) => {
             const facultyData = xlsx.utils.sheet_to_json(sheet, {
                 header: [
                     'employeeCode', 'title', 'name', 'designation',
-                    'orgUnit', 'employeeGroup', 'gender',
+                    'orgUnit', 'employeeGroup', 'gender', 'caste',
                     'personalEmail', 'officialEmail', 'mobile'
                 ],
                 range: 1 // skip header row
@@ -38,8 +38,8 @@ const updateFaculty = async (req, res) => {
                             title: row.title?.trim(),
                             name: row.name?.trim(),
                             designation: row.designation?.trim(),
-                            orgUnit: row.orgUnit?.trim(),
-                            employeeGroup: row.employeeGroup?.trim(),
+                            orgUnit: row.orgUnit?.trim().toUpperCase(),
+                            employeeGroup: row.employeeGroup?.trim().toUpperCase(),
                             gender: row.gender?.trim(),
                             personalEmail: row.personalEmail?.trim()?.toLowerCase(),
                             officialEmail: row.officialEmail?.trim()?.toLowerCase(),

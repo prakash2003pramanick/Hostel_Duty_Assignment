@@ -2,9 +2,11 @@
 const mongoose = require('mongoose');
 
 const DutySchema = new mongoose.Schema({
-    school: { type: String, required: true },
     date: { type: Date, required: true },
+    group: { type: String, required: true },
     hostel: { type: String, required: true },
+    startRoom: { type: Number, required: true },
+    endRoom: { type: Number, required: true },
     roomRange: { type: String, required: true },
     faculty1: {
         id: { type: mongoose.Schema.Types.ObjectId, ref: 'Faculty' },

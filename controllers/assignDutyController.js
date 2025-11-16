@@ -1,441 +1,493 @@
-// (top of the file remains unchanged)
-const xlsx = require('xlsx');
-const fs = require('fs');
-const path = require('path'); // needed for file paths
+// controllers/assignments.js
+const mongoose = require('mongoose');
 const Faculty = require('../models/faculty');
 const Hostel = require('../models/hostel');
+const Group = require('../models/group');
 const DutyAssignment = require('../models/dutyAssignment');
-const e = require('express');
+const xlsx = require('xlsx');
+const fs = require('fs');
+const path = require('path');
 
-const getLastDutyDate = (faculty) => {
-    // If lastDuty doesn't exist or doesn't have a date property, return epoch time
-    if (!faculty.lastDuty || !faculty.lastDuty.date) {
-        return new Date(0);
-    }
-    const dutyDate = new Date(faculty.lastDuty.date);
-    // Ensure the date is valid; otherwise, return epoch
-    return isNaN(dutyDate.getTime()) ? new Date(0) : dutyDate;
-};
+/** Utility helpers */
+const daysBetweenInclusive = (start, end) => Math.floor((end - start) / (1000 * 60 * 60 * 24)) + 1;
+const dateSeq = (start, len) => Array.from({ length: len }, (_, i) => new Date(start.getTime() + i * 86400000));
 
-// Sorts faculty lists by the last duty date, ascending (least recent first)
-const sortFacultyByLastDuty = (facultyList) => {
-    return facultyList.sort((a, b) => getLastDutyDate(a) - getLastDutyDate(b));
-};
+/** Convert assignments JSON to XLSX file (adds one blank row between different dates) */
+const assignmentsToExcel = (assignmentsByGroup) => {
+    const wb = xlsx.utils.book_new();
 
-const assignDuties = async (req, res) => {
-    try {
-        const { startDate, endDate, gender, excludeHostels, overwrite = false } = req.body;
+    const headers = [
+        "Date", "Hostel", "Room", "Employee Code", "Title", "Employee Name", "Designation",
+        "Org Unit", "Employee Group", "Gender", "Personal Email id", "OFFICIAL Email id", "Mobile"
+    ];
 
-        if (!startDate || !endDate || !gender) {
-            return res.status(400).json({ message: "Missing required fields: startDate, endDate, gender" });
-        }
+    for (const [groupName, records] of Object.entries(assignmentsByGroup)) {
+        // Sort records by date to be safe
+        const recsSorted = [...records].sort((a, b) => new Date(a.date) - new Date(b.date));
 
-        const start = new Date(startDate);
-        const end = new Date(endDate);
-        if (isNaN(start.getTime()) || isNaN(end.getTime())) {
-            return res.status(400).json({ message: "Invalid startDate or endDate provided." });
-        }
+        const aoa = [];
+        aoa.push(headers);
 
-        const totalDays = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1;
-        const workbook = xlsx.utils.book_new();
-        const EXCLUDED_SCHOOLS = ['SCHOOL OF COMPUTER ENGINEERING', 'SCHOOL OF COMPUTER APPLICATIONS', 'SCHOOL OF COMPUTER SCIENCE'];
-        const genderRegex = gender.toUpperCase() === 'MALE' ? /^BOYS$/i : /^GIRLS$/i;
+        let prevDateStr = null;
 
-        const hostels = await Hostel.aggregate([
-            { $match: { type: { $regex: genderRegex }, name: { $nin: excludeHostels || [] } } },
-            {
-                $addFields: {
-                    associatedSchoolCount: { $size: "$associatedSchools" },
-                    isAllEngineering: { $in: ["ALL ENGINEERING SCHOOL", "$associatedSchools"] },
-                    isExcluded: { $gt: [{ $size: { $setIntersection: ["$associatedSchools", EXCLUDED_SCHOOLS] } }, 0] },
-                    isPreferredSchool: {
-                        $cond: [
-                            { $eq: ["$associatedSchools", []] }, false,
-                            { $allElementsTrue: { $map: { input: "$associatedSchools", as: "school", in: { $regexMatch: { input: "$$school", regex: /^SCHOOL OF/ } } } } }
-                        ]
-                    }
-                }
-            },
-            { $sort: { isAllEngineering: 1, isExcluded: 1, isPreferredSchool: -1, associatedSchoolCount: 1 } }
-        ]);
-
-        if (hostels.length === 0) {
-            return res.status(404).json({ message: "No hostels found for the specified gender and exclusions." });
-        }
-
-        const allEligibleFaculty = await Faculty.find({
-            gender: new RegExp(`^${gender}$`, 'i'),
-            orgUnit: { $nin: EXCLUDED_SCHOOLS }
-        });
-
-        const facultyById = new Map(allEligibleFaculty.map(f => [f._id.toString(), f]));
-        const hostelNames = hostels.map(h => h.name);
-
-        const existingAssignmentsMap = new Map();
-        let hostelMonthlyCompletion = new Map();
-
-        if (!overwrite) {
-            const existingAssignments = await DutyAssignment.find({
-                date: { $gte: start, $lte: end },
-                hostel: { $in: hostelNames }
-            }).lean();
-
-            const monthlyRoomStats = new Map(); // key: hostel:YYYY-MM → maxRoomAssigned
-            for (const assignment of existingAssignments) {
-                const dateStr = new Date(assignment.date).toISOString().split('T')[0];
-                const monthKey = `${assignment.hostel}:${dateStr.slice(0, 7)}`;
-                const [startR, endR] = assignment.roomRange.split('-').map(n => parseInt(n.trim()));
-                const max = Math.max(startR, endR);
-                const prev = monthlyRoomStats.get(monthKey) || 0;
-                monthlyRoomStats.set(monthKey, Math.max(prev, max));
-
-                const key = `${dateStr}:${assignment.hostel}`;
-                existingAssignmentsMap.set(key, assignment);
+        for (const rec of recsSorted) {
+            const dateObj = new Date(rec.date);
+            const dateStr = isNaN(dateObj.getTime()) ? "" : dateObj.toLocaleDateString("en-GB"); // dd/mm/yyyy
+            // Insert one blank row between dates (but not before first date)
+            if (prevDateStr !== null && dateStr !== prevDateStr) {
+                aoa.push(Array(headers.length).fill(""));
             }
 
-            for (const [key, maxRoom] of monthlyRoomStats.entries()) {
-                const [hostelName] = key.split(':');
-                const hostelObj = hostels.find(h => h.name === hostelName);
-                if (hostelObj && maxRoom >= hostelObj.numberOfRooms) {
-                    hostelMonthlyCompletion.set(key, true);
+            const hostel = rec.hostel || "";
+            const roomRange = rec.roomRange || "";
+
+            const facs = rec.faculty || [];
+            facs.forEach((f, idx) => {
+                const row = [];
+                if (idx === 0) {
+                    row.push(dateStr, hostel, roomRange);
+                } else {
+                    row.push("", "", "");
                 }
-            }
-        }
-
-        const latestAssignments = await DutyAssignment.aggregate([
-            { $match: { hostel: { $in: hostelNames } } },
-            { $sort: { date: -1 } },
-            { $group: { _id: "$hostel", roomRange: { $first: "$roomRange" } } }
-        ]);
-
-        const roomRangeByHostelName = new Map();
-        latestAssignments.forEach(a => roomRangeByHostelName.set(a._id, a.roomRange));
-
-        const hostelRoomPointers = new Map(
-            hostels.map(h => {
-                const roomRange = roomRangeByHostelName.get(h.name);
-                let lastEnd = 0;
-                if (roomRange) {
-                    const rangeParts = roomRange.split('-').map(p => parseInt(p.trim()));
-                    lastEnd = rangeParts.length > 1 ? rangeParts[1] : rangeParts[0];
-                }
-                return [h._id.toString(), lastEnd];
-            })
-        );
-
-        const facultyBySchool = new Map();
-        for (const f of allEligibleFaculty) {
-            const school = f.orgUnit?.toUpperCase();
-            const group = f.employeeGroup === 'Teaching' ? 'teaching' : 'nonTeaching';
-            if (!school || EXCLUDED_SCHOOLS.includes(school)) continue;
-            if (!facultyBySchool.has(school)) {
-                facultyBySchool.set(school, { teaching: [], nonTeaching: [] });
-            }
-            facultyBySchool.get(school)[group].push(f);
-        }
-
-        facultyBySchool.forEach(schoolGroups => {
-            sortFacultyByLastDuty(schoolGroups.teaching);
-            sortFacultyByLastDuty(schoolGroups.nonTeaching);
-        });
-
-        const getAvailableFaculty = (associatedSchools, date, type) => {
-            const targetDate = new Date(date);
-            const targetMonth = targetDate.getMonth();
-            const targetYear = targetDate.getFullYear();
-
-            let best = null, bestSchool = null, bestDate = new Date(8640000000000000);
-            for (const school of associatedSchools) {
-                const upper = school.toUpperCase();
-                const list = facultyBySchool.get(upper)?.[type];
-                if (list?.length) {
-                    const cand = list[0];
-                    const last = getLastDutyDate(cand);
-                    if ((last.getMonth() !== targetMonth || last.getFullYear() !== targetYear) && last < bestDate) {
-                        best = cand;
-                        bestSchool = upper;
-                        bestDate = last;
-                    }
-                }
-            }
-            if (best) {
-                const list = facultyBySchool.get(bestSchool)[type];
-                list.shift(); list.push(best);
-                return best;
-            }
-
-            // Fallback
-            let oldest = null, oldestSchool = null, oldestDate = new Date(8640000000000000);
-            for (const [school, group] of facultyBySchool.entries()) {
-                const list = group[type];
-                if (list?.length) {
-                    const cand = list[0];
-                    const last = getLastDutyDate(cand);
-                    if (last < oldestDate) {
-                        oldest = cand;
-                        oldestSchool = school;
-                        oldestDate = last;
-                    }
-                }
-            }
-            if (oldest) {
-                const list = facultyBySchool.get(oldestSchool)[type];
-                list.shift(); list.push(oldest);
-                return oldest;
-            }
-            return null;
-        };
-
-        const newAssignments = [];
-        const facultyUpdates = [];
-        const workbookData = {};
-
-        for (const hostel of hostels) {
-            const hostelId = hostel._id.toString();
-            const associatedSchools = Array.isArray(hostel.associatedSchools) ? hostel.associatedSchools.map(s => s.toUpperCase()) : [];
-            workbookData[hostel.name] = [
-                ["Date", "Hostel", "Room Range", "Faculty Type", "Faculty Name", "Faculty ID", "Designation", "Org Unit", "Employee Group", "Gender", "Official Email", "Personal Email", "Mobile"]
-            ];
-
-            let hostelDutiesFinished = false;
-            const ROOMS_PER_DAY = 20;
-
-            for (let offset = 0; offset < totalDays; offset++) {
-                if (hostelDutiesFinished) break;
-                const date = new Date(start);
-                date.setDate(start.getDate() + offset);
-                const dateStr = date.toISOString().split('T')[0];
-                const monthKey = `${hostel.name}:${dateStr.slice(0, 7)}`;
-                const lookupKey = `${dateStr}:${hostel.name}`;
-
-                if (!overwrite && hostelMonthlyCompletion.get(monthKey)) {
-                    console.log(`Skipping ${hostel.name} for ${monthKey} as duty is already completed.`);
-                    continue;
-                }
-
-                const existingAssignment = existingAssignmentsMap.get(lookupKey);
-                if (existingAssignment) {
-                    const f1 = facultyById.get(existingAssignment.faculty1.id.toString());
-                    const f2 = facultyById.get(existingAssignment.faculty2.id.toString());
-                    if (!f1 || !f2) continue;
-
-                    const teaching = f1.employeeGroup === 'Teaching' ? f1 : f2;
-                    const nonTeaching = f1.employeeGroup === 'Teaching' ? f2 : f1;
-
-                    workbookData[hostel.name].push([
-                        dateStr, hostel.name, existingAssignment.roomRange, "Teaching", teaching.name, teaching.employeeCode, teaching.designation, teaching.orgUnit, teaching.employeeGroup, teaching.gender, teaching.officialEmail, teaching.personalEmail, teaching.mobile
-                    ]);
-                    workbookData[hostel.name].push([
-                        "", "", "", "Non-Teaching", nonTeaching.name, nonTeaching.employeeCode, nonTeaching.designation, nonTeaching.orgUnit, nonTeaching.employeeGroup, nonTeaching.gender, nonTeaching.officialEmail, nonTeaching.personalEmail, nonTeaching.mobile
-                    ]);
-                    workbookData[hostel.name].push([]);
-                    continue;
-                }
-
-                let currentRoomStart = (hostelRoomPointers.get(hostelId) % hostel.numberOfRooms) + 1;
-                if (currentRoomStart > hostel.numberOfRooms) {
-                    hostelDutiesFinished = true;
-                    continue;
-                }
-
-                let endRoom = currentRoomStart + ROOMS_PER_DAY - 1;
-                if (endRoom >= hostel.numberOfRooms) {
-                    endRoom = hostel.numberOfRooms;
-                    hostelDutiesFinished = true;
-                }
-
-                const roomRange = `${currentRoomStart}-${endRoom}`;
-                hostelRoomPointers.set(hostelId, endRoom);
-
-                const tFaculty = getAvailableFaculty(associatedSchools, date, 'teaching');
-                const ntFaculty = getAvailableFaculty(associatedSchools, date, 'nonTeaching');
-                if (!tFaculty || !ntFaculty) continue;
-                const dutyInfo = { date, hostel: hostel.name, roomAlloted: roomRange, numberOfRooms: endRoom - currentRoomStart + 1 };
-                tFaculty.lastDuty = dutyInfo;
-                ntFaculty.lastDuty = dutyInfo;
-
-                newAssignments.push({
-                    school: tFaculty.orgUnit, date, hostel: hostel.name, roomRange,
-                    faculty1: { id: tFaculty._id, name: tFaculty.name, employeeGroup: 'Teaching' },
-                    faculty2: { id: ntFaculty._id, name: ntFaculty.name, employeeGroup: 'Non-Teaching' }
-                });
-
-                facultyUpdates.push({ updateOne: { filter: { _id: tFaculty._id }, update: { $set: { lastDuty: dutyInfo } } } });
-                facultyUpdates.push({ updateOne: { filter: { _id: ntFaculty._id }, update: { $set: { lastDuty: dutyInfo } } } });
-
-                workbookData[hostel.name].push([
-                    dateStr, hostel.name, roomRange, "Teaching", tFaculty.name, tFaculty.employeeCode, tFaculty.designation, tFaculty.orgUnit, tFaculty.employeeGroup, tFaculty.gender, tFaculty.officialEmail, tFaculty.personalEmail, tFaculty.mobile
-                ]);
-                workbookData[hostel.name].push([
-                    "", "", "", "Non-Teaching", ntFaculty.name, ntFaculty.employeeCode, ntFaculty.designation, ntFaculty.orgUnit, ntFaculty.employeeGroup, ntFaculty.gender, ntFaculty.officialEmail, ntFaculty.personalEmail, ntFaculty.mobile
-                ]);
-                workbookData[hostel.name].push([]);
-            }
-        }
-
-        if (newAssignments.length > 0) await DutyAssignment.insertMany(newAssignments);
-        if (facultyUpdates.length > 0) await Faculty.bulkWrite(facultyUpdates);
-
-        for (const hostelName in workbookData) {
-            if (workbookData[hostelName].length > 1) {
-                let sheetName = hostelName.replace(/[/\\?*[\]]/g, '').slice(0, 31);
-                const sheet = xlsx.utils.aoa_to_sheet(workbookData[hostelName]);
-                xlsx.utils.book_append_sheet(workbook, sheet, sheetName);
-            }
-        }
-
-        const filePath = path.join(__dirname, `../duty-output-${Date.now()}.xlsx`);
-        xlsx.writeFile(workbook, filePath);
-
-        res.download(filePath, 'duty-schedule.xlsx', (err) => {
-            if (err) console.error('Download error:', err);
-            fs.unlink(filePath, (unlinkErr) => {
-                if (unlinkErr) console.error('Error deleting temp file:', unlinkErr);
+                row.push(
+                    f.employeeCode || (f._id ? String(f._id) : ""),
+                    f.title || "",
+                    f.name || "",
+                    f.designation || "",
+                    f.orgUnit || "",
+                    f.employeeGroup || "",
+                    f.gender || "",
+                    f.personalEmail || "",
+                    f.officialEmail || "",
+                    f.mobile || ""
+                );
+                aoa.push(row);
             });
-        });
 
-    } catch (error) {
-        console.error("Error in assignDuties:", error);
-        res.status(500).json({ message: "An internal server error occurred during duty assignment." });
+            // If no faculty (slot empty), still write an empty row showing date/hostel/room but blanks for person
+            if (facs.length === 0) {
+                aoa.push([dateStr, hostel, roomRange, "", "", "", "", "", "", "", "", "", ""]);
+            }
+
+            prevDateStr = dateStr;
+        }
+
+        const ws = xlsx.utils.aoa_to_sheet(aoa);
+        const sheetName = (groupName || "Group").substring(0, 31);
+        xlsx.utils.book_append_sheet(wb, ws, sheetName);
     }
+
+    // Save file to /tmp or downloads path
+    const filePath = path.join(__dirname, "../downloads", `assignments_${Date.now()}.xlsx`);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    xlsx.writeFile(wb, filePath);
+    return filePath;
 };
 
-const assignDutiesManually = async (req, res) => {
+/** Faculty buckets grouped by orgUnit and Teaching/NonTeaching (in-memory lists) */
+const buildFacultyBuckets = (facultyList) => {
+    const map = new Map();
+    const getLastDutyTime = (f) => (!f.lastDuty?.date ? 0 : new Date(f.lastDuty.date).getTime() || 0);
+    for (const f of facultyList) {
+        const key = f.orgUnit || '__UNKNOWN__';
+        if (!map.has(key)) map.set(key, { Teaching: [], NonTeaching: [] });
+        const bucket = map.get(key);
+        const target = f.employeeGroup?.toLowerCase() === 'teaching' ? 'Teaching' : 'NonTeaching';
+        bucket[target].push(f);
+    }
+    for (const b of map.values()) {
+        b.Teaching.sort((a, b) => getLastDutyTime(a) - getLastDutyTime(b));
+        b.NonTeaching.sort((a, b) => getLastDutyTime(a) - getLastDutyTime(b));
+    }
+    return map;
+};
+
+/** Allocate hostel days proportionally by rooms (Largest Remainder) */
+const allocateDaysProportional = (hostels, totalDays) => {
+    const totalRooms = hostels.reduce((s, h) => s + (h.numberOfRooms || 0), 0);
+    if (!totalRooms) {
+        const per = Math.floor(totalDays / hostels.length);
+        const rem = totalDays - per * hostels.length;
+        const out = new Map();
+        for (let i = 0; i < hostels.length; i++) out.set(hostels[i].name, per + (i < rem ? 1 : 0));
+        return out;
+    }
+    const quotas = hostels.map(h => ((h.numberOfRooms || 0) / totalRooms) * totalDays);
+    const floors = quotas.map(q => Math.floor(q));
+    let allocated = floors.reduce((s, x) => s + x, 0);
+    const remainders = quotas.map((q, i) => ({ idx: i, rem: q - floors[i] })).sort((a, b) => b.rem - a.rem);
+    const out = new Map(hostels.map((h, i) => [h.name, floors[i]]));
+    let ri = 0;
+    while (allocated < totalDays) {
+        const target = remainders[ri].idx;
+        out.set(hostels[target].name, out.get(hostels[target].name) + 1);
+        allocated++; ri = (ri + 1) % remainders.length;
+    }
+    return out;
+};
+
+/** Split a numeric range [start..end] into k contiguous chunks (distribute remainder to earlier chunks) */
+const splitRangeIntoChunks = (start, end, k) => {
+    if (k <= 0) return [];
+    const total = end - start + 1;
+    const base = Math.floor(total / k);
+    let rem = total % k;
+    const chunks = [];
+    let cur = start;
+    for (let i = 0; i < k; i++) {
+        const size = base + (rem > 0 ? 1 : 0);
+        if (rem > 0) rem--;
+        if (size <= 0) {
+            chunks.push(null);
+        } else {
+            chunks.push({ start: cur, end: cur + size - 1 });
+            cur += size;
+        }
+    }
+    return chunks.filter(c => c);
+};
+
+/** Slice rooms into k chunks (used earlier to slice whole hostel across its allocated days) */
+const sliceRooms = (n, k) => {
+    if (k <= 0) return [];
+    const base = Math.floor(n / k);
+    let rem = n % k;
+    const slices = [];
+    let cur = 1;
+    for (let i = 0; i < k; i++) {
+        const size = base + (rem > 0 ? 1 : 0);
+        if (rem > 0) rem--;
+        if (size > 0) {
+            slices.push({ start: cur, end: cur + size - 1 });
+            cur += size;
+        }
+    }
+    return slices;
+};
+
+/**
+ * NEW: Build balanced hostel sequence (spread each hostel's quota evenly over totalDays)
+ * - hostelDaysMap: Map(hostelName => quotaDays)
+ * - totalDays: integer
+ * returns array length totalDays where each entry is a hostelName
+ */
+const buildBalancedHostelSequence = (hostelDaysMap, totalDays) => {
+    // Convert to array of { name, quota }
+    const hostels = [...hostelDaysMap.entries()].map(([name, quota]) => ({ name, quota }));
+    // slots to fill
+    const slots = new Array(totalDays).fill(null);
+
+    // Sort hostels by descending quota (place large quotas first to allow even spacing)
+    hostels.sort((a, b) => b.quota - a.quota);
+
+    for (const { name, quota } of hostels) {
+        if (!quota || quota <= 0) continue;
+        const interval = totalDays / quota;
+
+        for (let i = 0; i < quota; i++) {
+            // ideal center position for the i-th occurrence of this hostel
+            let ideal = Math.floor(i * interval + interval / 2);
+            if (ideal < 0) ideal = 0;
+            if (ideal >= totalDays) ideal = totalDays - 1;
+
+            // if ideal occupied, search nearest empty slot
+            if (slots[ideal] === null) {
+                slots[ideal] = name;
+                continue;
+            }
+
+            // search radius expanding outward, prefer the nearest available slot
+            let placed = false;
+            for (let d = 1; d < totalDays && !placed; d++) {
+                const left = ideal - d;
+                const right = ideal + d;
+                // try left first then right (keeps distribution symmetric)
+                if (left >= 0 && slots[left] === null) {
+                    slots[left] = name;
+                    placed = true;
+                    break;
+                }
+                if (right < totalDays && slots[right] === null) {
+                    slots[right] = name;
+                    placed = true;
+                    break;
+                }
+            }
+            // If still not placed (rare), find any empty slot
+            if (!placed) {
+                for (let j = 0; j < totalDays; j++) {
+                    if (slots[j] === null) {
+                        slots[j] = name;
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // If any slot remains null (should not happen because quotas sum to totalDays),
+    // fill them by cycling hostels (fallback safety).
+    if (slots.some(s => s === null)) {
+        let idx = 0;
+        for (let i = 0; i < totalDays; i++) {
+            if (slots[i] === null) {
+                slots[i] = hostels[idx % hostels.length].name;
+                idx++;
+            }
+        }
+    }
+
+    return slots;
+};
+
+/**
+ * Helpers to pick individual faculty (respecting in-memory rotation and NOT reusing faculty in same month)
+ * facultyBuckets: Map(orgUnit => {Teaching:[], NonTeaching:[]})
+ * schools: array of school keys
+ *
+ * IMPORTANT: these functions REMOVE the chosen faculty from the in-memory buckets so they will not be re-assigned again
+ * during this run (i.e. this month).
+ */
+const pickFacultyOfType = (facultyBuckets, schools, type, usedSet) => {
+    for (const s of schools) {
+        const bucket = facultyBuckets.get(s);
+        if (!bucket) continue;
+        const list = type === 'Teaching' ? bucket.Teaching : bucket.NonTeaching;
+        for (let i = 0; i < list.length; i++) {
+            const candidate = list[i];
+            if (usedSet.has(String(candidate._id))) continue;
+            // REMOVE from pool permanently for this run (no re-insertion)
+            list.splice(i, 1);
+            usedSet.add(String(candidate._id));
+            return candidate;
+        }
+    }
+    return null;
+};
+
+/** pick any available faculty (any type) and remove them from pool so they won't be reused in the month */
+const pickAnyFaculty = (facultyBuckets, usedSet) => {
+    for (const bucket of facultyBuckets.values()) {
+        for (const listName of ['Teaching', 'NonTeaching']) {
+            const list = bucket[listName];
+            for (let i = 0; i < list.length; i++) {
+                const candidate = list[i];
+                if (usedSet.has(String(candidate._id))) continue;
+                // REMOVE from pool permanently
+                list.splice(i, 1);
+                usedSet.add(String(candidate._id));
+                return candidate;
+            }
+        }
+    }
+    return null;
+};
+
+/** Build slots for a day:
+ *  n = numberOfFacutlyPerDay
+ *  pairs = floor(n/2)  -> each pair corresponds to one slot (pair-slot)
+ *  singles = n % 2 -> each single corresponds to one slot (single-slot)
+ */
+const buildDaySlotsDescriptor = (n) => {
+    const pairs = Math.floor(n / 2);
+    const singles = n % 2;
+    const slots = [];
+    for (let i = 0; i < pairs; i++) slots.push({ type: 'pair' });
+    if (singles) slots.push({ type: 'single' });
+    return slots;
+};
+
+/** Main assignment */
+const assignDuties = async (req, res) => {
+    const session = await mongoose.startSession();
     try {
-        let assignments = req.body;
+        const { startDate, endDate, gender, excludedGroups = [], excludedSchools = [], excludedHostels = [] } = req.body;
+        if (!startDate || !endDate || !gender) return res.status(400).json({ message: "Missing fields" });
 
-        // Allow single object as well as array
-        if (!assignments || (typeof assignments !== 'object')) {
-            return res.status(400).json({ error: "Invalid input format. Expecting an object or array of assignments." });
-        }
+        const start = new Date(startDate), end = new Date(endDate);
+        const totalDays = daysBetweenInclusive(start, end);
+        if (totalDays <= 0) return res.status(400).json({ message: "Invalid dates" });
 
-        if (!Array.isArray(assignments)) {
-            assignments = [assignments];
-        }
+        const groups = await Group.find({ type: new RegExp(`^${gender}$`, 'i'), name: { $nin: excludedGroups } }).lean();
+        if (!groups.length) return res.status(404).json({ message: "No groups" });
 
-        if (assignments.length === 0) {
-            return res.status(400).json({ error: "No assignments provided." });
-        }
+        const hostelsAll = await Hostel.find({ type: new RegExp(`^${gender}$`, 'i'), name: { $nin: excludedHostels } }).lean();
+        const faculties = await Faculty.find({ gender: new RegExp(`^${gender}$`, 'i'), orgUnit: { $nin: excludedSchools } });
+        if (!faculties.length) return res.status(404).json({ message: "No faculty" });
+
+        // in-memory rotation buckets (faculty pools)
+        const buckets = buildFacultyBuckets(faculties);
+
+        // Start transaction
+        session.startTransaction();
 
         const bulkDutyOps = [];
-        const bulkFacultyOps = [];
+        // record last duty for faculty to bulk update at end
+        const facultyLastDutyMap = new Map();
+        const assignmentsByGroup = {};
 
-        for (let i = 0; i < assignments.length; i++) {
-            const entry = assignments[i];
-            const { faculty1Id, faculty2Id, hostelName, date, range } = entry;
+        for (const g of groups) {
+            const hostels = hostelsAll.filter(h => (g.hostelName || []).includes(h.name));
+            if (!hostels.length) continue;
 
-            // Validate required fields
-            if (!faculty1Id || !faculty2Id || !hostelName || !date || !range) {
-                return res.status(400).json({
-                    error: `Missing required fields in assignment at index ${i}. Required: faculty1Id, faculty2Id, hostelName, date, range.`
-                });
+            const hostelDaysMap = allocateDaysProportional(hostels, totalDays);
+
+            // per-hostel day-slices (used across days)
+            const hostelSlices = new Map();
+            for (const h of hostels) {
+                const dpi = Math.max(1, hostelDaysMap.get(h.name) || 0);
+                hostelSlices.set(h.name, sliceRooms(h.numberOfRooms || 0, dpi));
             }
 
-            // Validate date
-            const dutyDate = new Date(date);
-            if (isNaN(dutyDate)) {
-                return res.status(400).json({
-                    error: `Invalid date provided in assignment at index ${i}: ${date}`
-                });
-            }
+            // Use balanced distribution here instead of greedy rotation
+            const sequence = buildBalancedHostelSequence(hostelDaysMap, totalDays);
+            const dates = dateSeq(start, totalDays);
 
-            // Fetch faculty details
-            const [faculty1, faculty2] = await Promise.all([
-                Faculty.findOne({ employeeCode: faculty1Id }),
-                Faculty.findOne({ employeeCode: faculty2Id })
-            ]);
+            assignmentsByGroup[g.name] = [];
 
-            if (!faculty1 || !faculty2) {
-                return res.status(400).json({
-                    error: `Invalid faculty ID(s) in assignment at index ${i}.`
-                });
-            }
+            for (let dayIndex = 0; dayIndex < totalDays; dayIndex++) {
+                const date = dates[dayIndex];
+                const hostelName = sequence[dayIndex];
+                if (!hostelName) continue;
+                const hostel = hostels.find(h => h.name === hostelName);
+                if (!hostel) continue;
 
-            // Create duty assignment
-            bulkDutyOps.push({
-                insertOne: {
-                    document: {
-                        school: faculty1.orgUnit || "UNKNOWN",
-                        date: dutyDate,
+                const slicesForHostel = hostelSlices.get(hostelName) || [];
+                const daySlice = slicesForHostel.shift();
+                if (!daySlice) continue;
+
+                // build slots and chunk the day's slice
+                const numFac = g.numberOfFacutlyPerDay || 1;
+                const slotsDesc = buildDaySlotsDescriptor(numFac);
+                const chunkCount = slotsDesc.length;
+                const chunkRanges = splitRangeIntoChunks(daySlice.start, daySlice.end, chunkCount);
+
+                // usedToday avoids assigning same person twice in the same day (as another safety)
+                const usedToday = new Set();
+
+                // priority lists
+                const assocSchools = (hostel.associatedSchools && hostel.associatedSchools.length) ? hostel.associatedSchools.slice() : Array.from(buckets.keys());
+                const nonAssoc = (hostel.nonAssociatedSchools && hostel.nonAssociatedSchools.length) ? hostel.nonAssociatedSchools.slice() : Array.from(buckets.keys()).filter(k => !assocSchools.includes(k));
+
+                for (let slotIdx = 0; slotIdx < chunkCount; slotIdx++) {
+                    const slot = slotsDesc[slotIdx];
+                    const chunk = chunkRanges[slotIdx];
+                    if (!chunk) continue;
+
+                    let assignedFacultyObjects = [];
+
+                    if (slot.type === 'pair') {
+                        let teach = pickFacultyOfType(buckets, assocSchools, 'Teaching', usedToday)
+                            || pickFacultyOfType(buckets, nonAssoc, 'Teaching', usedToday)
+                            || null;
+                        let nonteach = pickFacultyOfType(buckets, assocSchools, 'NonTeaching', usedToday)
+                            || pickFacultyOfType(buckets, nonAssoc, 'NonTeaching', usedToday)
+                            || null;
+
+                        // If couldn't get both (not enough), try any available distinct people (still removing them)
+                        if (!teach || !nonteach) {
+                            if (!teach) teach = pickAnyFaculty(buckets, usedToday);
+                            if (!nonteach) nonteach = pickAnyFaculty(buckets, usedToday);
+                        }
+
+                        if (teach) assignedFacultyObjects.push(teach);
+                        if (nonteach) assignedFacultyObjects.push(nonteach);
+
+                    } else { // single slot
+                        let single = pickFacultyOfType(buckets, assocSchools, 'Teaching', usedToday)
+                            || pickFacultyOfType(buckets, nonAssoc, 'Teaching', usedToday)
+                            || pickFacultyOfType(buckets, assocSchools, 'NonTeaching', usedToday)
+                            || pickFacultyOfType(buckets, nonAssoc, 'NonTeaching', usedToday)
+                            || pickAnyFaculty(buckets, usedToday);
+
+                        if (single) assignedFacultyObjects.push(single);
+                    }
+
+                    // transform to plain object for saving & excel
+                    const facultyForDoc = assignedFacultyObjects.map(f => ({
+                        _id: f._id,
+                        employeeCode: f.employeeCode,
+                        title: f.title,
+                        name: f.name,
+                        designation: f.designation,
+                        orgUnit: f.orgUnit,
+                        employeeGroup: f.employeeGroup,
+                        gender: f.gender,
+                        personalEmail: f.personalEmail,
+                        officialEmail: f.officialEmail,
+                        mobile: f.mobile
+                    }));
+
+                    const roomRange = `${chunk.start}-${chunk.end}`;
+                    const doc = {
+                        school: facultyForDoc[0]?.orgUnit || "UNKNOWN",
+                        date,
+                        group: g.name,
                         hostel: hostelName,
-                        roomRange: range,
-                        faculty1: {
-                            id: faculty1._id,
-                            name: faculty1.name,
-                            employeeGroup: faculty1.employeeGroup,
-                        },
-                        faculty2: {
-                            id: faculty2._id,
-                            name: faculty2.name,
-                            employeeGroup: faculty2.employeeGroup,
-                        },
-                    },
-                },
+                        startRoom: chunk.start,
+                        endRoom: chunk.end,
+                        roomRange,
+                        faculty: facultyForDoc
+                    };
+
+                    // queue insert op
+                    bulkDutyOps.push({ insertOne: { document: doc } });
+
+                    // mark faculty lastDuty for bulk update (and this acts as storage of removed faculty)
+                    for (const f of facultyForDoc) {
+                        facultyLastDutyMap.set(String(f._id), {
+                            _id: f._id,
+                            date,
+                            hostel: hostelName,
+                            roomAlloted: roomRange,
+                            numberOfRooms: chunk.end - chunk.start + 1
+                        });
+                    }
+
+                    // build assignments JSON for excel generation
+                    assignmentsByGroup[g.name].push({
+                        date,
+                        hostel: hostelName,
+                        roomRange,
+                        faculty: facultyForDoc
+                    });
+                } // end slots
+            } // end days
+        } // end groups
+
+        // build faculty bulk update ops from map
+        const bulkFacultyOps = [];
+        for (const [fid, lastDuty] of facultyLastDutyMap.entries()) {
+            bulkFacultyOps.push({
+                updateOne: {
+                    filter: { _id: lastDuty._id },
+                    update: { $set: { lastDuty: { date: lastDuty.date, hostel: lastDuty.hostel, roomAlloted: lastDuty.roomAlloted, numberOfRooms: lastDuty.numberOfRooms } } }
+                }
             });
-
-            // Update lastDuty if newer
-            const updateLastDuty = (faculty) => {
-                return !faculty.lastDuty?.date || new Date(faculty.lastDuty.date) < dutyDate;
-            };
-
-            if (updateLastDuty(faculty1)) {
-                bulkFacultyOps.push({
-                    updateOne: {
-                        filter: { _id: faculty1._id },
-                        update: {
-                            $set: {
-                                lastDuty: {
-                                    date: dutyDate,
-                                    hostel: hostelName,
-                                    roomAlloted: range,
-                                    numberOfRooms: calculateRoomCount(range),
-                                },
-                            },
-                        },
-                    },
-                });
-            }
-
-            if (updateLastDuty(faculty2)) {
-                bulkFacultyOps.push({
-                    updateOne: {
-                        filter: { _id: faculty2._id },
-                        update: {
-                            $set: {
-                                lastDuty: {
-                                    date: dutyDate,
-                                    hostel: hostelName,
-                                    roomAlloted: range,
-                                    numberOfRooms: calculateRoomCount(range),
-                                },
-                            },
-                        },
-                    },
-                });
-            }
         }
 
-        if (bulkDutyOps.length > 0) {
-            await DutyAssignment.bulkWrite(bulkDutyOps);
-        }
+        // write in bulk (outside loops) — attach session
+        if (bulkDutyOps.length) await DutyAssignment.bulkWrite(bulkDutyOps, { session });
+        if (bulkFacultyOps.length) await Faculty.bulkWrite(bulkFacultyOps, { session });
 
-        if (bulkFacultyOps.length > 0) {
-            await Faculty.bulkWrite(bulkFacultyOps);
-        }
+        await session.commitTransaction();
+        session.endSession();
 
-        return res.status(200).json({ message: "Duties assigned successfully ✅" });
+        // convert to Excel and send download
+        const filePath = assignmentsToExcel(assignmentsByGroup);
+        return res.download(filePath, "assignments.xlsx", (err) => {
+            // best-effort cleanup
+            try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (e) { /* ignore */ }
+            if (err) console.error("download error:", err);
+        });
 
     } catch (err) {
-        console.error("Duty assignment error:", err);
-        return res.status(500).json({ error: "Something went wrong during duty assignment." });
+        await session.abortTransaction().catch(() => { });
+        session.endSession();
+        console.error(err);
+        return res.status(500).json({ ok: false, error: err.message || String(err) });
     }
 };
 
-// Util: parse "1-20" → 20 rooms
-function calculateRoomCount(range) {
-    const [start, end] = range.split("-").map(Number);
-    if (!isNaN(start) && !isNaN(end)) return end - start + 1;
-    return 0;
-}
-
-module.exports = { assignDuties, assignDutiesManually };
+module.exports = { assignDuties };
