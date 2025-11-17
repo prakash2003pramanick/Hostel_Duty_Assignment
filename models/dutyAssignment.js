@@ -8,15 +8,9 @@ const DutySchema = new mongoose.Schema({
     startRoom: { type: Number, required: true },
     endRoom: { type: Number, required: true },
     roomRange: { type: String, required: true },
-    faculty1: {
-        id: { type: mongoose.Schema.Types.ObjectId, ref: 'Faculty' },
-        name: String,
-        employeeGroup: String,
-    },
-    faculty2: {
-        id: { type: mongoose.Schema.Types.ObjectId, ref: 'Faculty' },
-        name: String,
-        employeeGroup: String,
+    faculty: {
+        // mixed
+        type: mongoose.Schema.Types.Mixed,
     }
 }, { timestamps: true });
 

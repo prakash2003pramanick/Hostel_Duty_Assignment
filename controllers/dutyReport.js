@@ -1,6 +1,7 @@
 const Faculty = require('../models/faculty');
 const XLSX = require('xlsx');
 const moment = require('moment');
+const dutyAssignment = require('../models/dutyAssignment');
 
 const generateFacultyDutyFrequency = async (req, res) => {
     try {
@@ -69,21 +70,63 @@ const generateFacultyDutyFrequency = async (req, res) => {
 const generateFacultyDutyReport = async (req, res) => {
     try {
         const { empCode } = req.params;
-        
+        if (!empCode) return res.status(400).json({ message: 'Employee code is required' });
 
-        if (!empCode) {
-            return res.status(400).json({ message: 'Employee code is required' });
-        }
+        const pipeline = [
+            // only documents where faculty array contains the empCode
+            { $match: { "faculty.employeeCode": empCode } },
 
-        const faculty = await Faculty.findOne({ empCode }).lean();
-        if (!faculty) {
-            return res.status(404).json({ message: 'Faculty not found' });
-        }
-        return res.status(200).json({ message: 'Faculty found', faculty });
+            // compute index of the matching faculty object inside the faculty array
+            {
+                $addFields: {
+                    matchIndex: { $indexOfArray: ["$faculty.employeeCode", empCode] }
+                }
+            },
 
+            // sort documents by date ascending (oldest first). If you want newest first, use -1.
+            { $sort: { date: 1, matchIndex: 1 } },
+
+            // reorder faculty array to put the matching element first (if present)
+            {
+                $addFields: {
+                    faculty: {
+                        $let: {
+                            vars: { idx: "$matchIndex", arr: "$faculty" },
+                            in: {
+                                $cond: [
+                                    { $lt: ["$$idx", 0] }, // if not found, leave as-is
+                                    "$$arr",
+                                    {
+                                        $concatArrays: [
+                                            [{ $arrayElemAt: ["$$arr", "$$idx"] }],
+                                            {
+                                                $filter: {
+                                                    input: "$$arr",
+                                                    as: "f",
+                                                    cond: { $ne: ["$$f.employeeCode", empCode] }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            },
+
+            // drop helper field
+            { $project: { matchIndex: 0 } }
+        ];
+
+        const history = await dutyAssignment.aggregate(pipeline).allowDiskUse(true);
+        if (!history || history.length === 0) return res.status(404).json({ message: 'Faculty not found' });
+
+        return res.status(200).json({ message: 'Faculty found', history });
     } catch (error) {
         console.error(error);
-        res.status(500).json({ message: 'Internal server error', error: error.message });
+        return res.status(500).json({ message: 'Internal server error', error: error.message });
     }
-}
+};
+
 module.exports = { generateFacultyDutyFrequency, generateFacultyDutyReport };
