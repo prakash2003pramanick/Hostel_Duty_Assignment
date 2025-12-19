@@ -4,205 +4,235 @@ const Faculty = require('../models/faculty');
 const Hostel = require('../models/hostel');
 const Group = require('../models/group');
 const DutyAssignment = require('../models/dutyAssignment');
-const xlsx = require('xlsx');
-const fs = require('fs');
-const path = require('path');
-const { totalmem } = require('os');
 
-/** Main assignment */
+/** MAIN CONTROLLER */
 const assignDuties = async (req, res) => {
     const session = await mongoose.startSession();
+
     try {
-        const { startDate, endDate, gender, excludedGroups = [], excludedSchools = [], excludedHostels = [] } = req.body;
-        if (!startDate || !endDate || !gender) return res.status(400).json({ message: "Missing fields" });
-        const start = new Date(startDate), end = new Date(endDate);
-        const totalDays = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1;
-        let startPointer = start;
+        const {
+            startDate,
+            endDate,
+            gender,
+            excludedGroups = [],
+            excludedSchools = [],
+            excludedHostels = []
+        } = req.body;
 
-        console.log(`Assigning duties from ${start.toDateString()} to ${end.toDateString()} for gender ${gender}`);
-
-        // ............................... Helper functions ...............................
-
-
-        const groups = await Group.find({ type: new RegExp(`^${gender}$`, 'i'), name: { $nin: excludedGroups } }).lean();
-        if (!groups.length) return res.status(404).json({ message: "No groups" });
-        // console.log(`Found ${groups} groups for assignment`);
-
-        const hostels = await Hostel.find({ type: new RegExp(`^${gender}$`, 'i'), name: { $nin: excludedHostels } }).lean();
-        if (!hostels.length) return res.status(404).json({ message: "No hostels" });
-        // console.log(`Found ${hostels} hostels for assignment`);
-
-        const faculties = await Faculty.find({ gender: new RegExp(`^${gender}$`, 'i'), orgUnit: { $nin: excludedSchools } });
-        if (!faculties.length) return res.status(404).json({ message: "No faculty" });
-        // console.log(`Found ${faculties} faculties for assignment`);
-
-
-        // Filter faculties into buckets by school
-        const facultyBucketsTeaching = new Map();
-        const facultyBucketsNonTeaching = new Map();
-        for (const f of faculties) {
-            const bucketMap = (f.employeeGroup.toUpperCase() === 'TEACHING') ? facultyBucketsTeaching : facultyBucketsNonTeaching;
-            if (!bucketMap.has(f.orgUnit)) bucketMap.set(f.orgUnit, []);
-            bucketMap.get(f.orgUnit).push(f);
+        if (!startDate || !endDate || !gender) {
+            return res.status(400).json({ message: "Missing required fields" });
         }
 
-        // Sort each bucket by lastDuty date (oldest first)
-        for (const bucket of facultyBucketsTeaching.values()) {
-            bucket.sort((a, b) => {
-                const dateA = a.lastDuty?.date || new Date(0);
-                const dateB = b.lastDuty?.date || new Date(0);
-                return dateA - dateB;
+        const start = new Date(startDate);
+        const end = new Date(endDate);
+        const totalDays =
+            Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1;
+
+        /** FETCH MASTER DATA */
+        const groups = await Group.find({
+            type: new RegExp(`^${gender}$`, 'i'),
+            name: { $nin: excludedGroups }
+        }).lean();
+
+        const hostels = await Hostel.find({
+            type: new RegExp(`^${gender}$`, 'i'),
+            name: { $nin: excludedHostels }
+        }).lean();
+
+        const faculties = await Faculty.find({
+            gender: new RegExp(`^${gender}$`, 'i'),
+            orgUnit: { $nin: excludedSchools }
+        }).lean();
+
+        if (!groups.length || !hostels.length || !faculties.length) {
+            return res.status(404).json({ message: "Insufficient data" });
+        }
+
+        /* ------------------------------------------------------------------
+           🔑 RESUME LOGIC (OPTION-1) — SINGLE DB HIT
+           ------------------------------------------------------------------ */
+
+        const hostelNames = hostels.map(h => h.name);
+
+        const lastAssignments = await DutyAssignment.aggregate([
+            {
+                $match: {
+                    hostel: { $in: hostelNames },
+                    date: { $lt: start }
+                }
+            },
+            {
+                $group: {
+                    _id: "$hostel",
+                    maxEndRoom: { $max: "$endRoom" }
+                }
+            }
+        ]);
+
+        const lastRoomMap = new Map();
+        for (const row of lastAssignments) {
+            lastRoomMap.set(row._id, row.maxEndRoom);
+        }
+
+        /** HOSTEL STATE (RESUMABLE) */
+        const hostelState = new Map();
+        for (const h of hostels) {
+            const lastRoom = lastRoomMap.get(h.name) || 0;
+            hostelState.set(h.name, {
+                ...h,
+                nextRoom: lastRoom + 1
             });
         }
-        for (const bucket of facultyBucketsNonTeaching.values()) {
-            bucket.sort((a, b) => {
-                const dateA = a.lastDuty?.date || new Date(0);
-                const dateB = b.lastDuty?.date || new Date(0);
-                return dateA - dateB;
-            });
-        }
-        // print the first 1 of each bucket
-        console.log("Faculty Buckets Teaching after sorting by lastDuty:");
-        for (const [school, bucket] of facultyBucketsTeaching.entries()) {
-            console.log(`School: ${school}, Faculty Count: ${bucket.length}, Oldest Duty: ${bucket[0]?.lastDuty?.date || 'N/A'}`);
-        }
-        console.log("Faculty Buckets Non-Teaching after sorting by lastDuty:");
-        for (const [school, bucket] of facultyBucketsNonTeaching.entries()) {
-            console.log(`School: ${school}, Faculty Count: ${bucket.length}, Oldest Duty: ${bucket[0]?.lastDuty?.date || 'N/A'}`);
-        }
 
-        // Start transaction
+        /* ------------------------------------------------------------------ */
+
+        /** DUMMY FACULTY PICKER (UNCHANGED) */
+        const pickFacultiesForGroup = (group) =>
+            faculties.slice(0, group.numberOfFacutlyPerDay);
+
+        const response = [];
+        const bulkDutyOps = [];
+
         session.startTransaction();
 
-        const bulkDutyOps = [];
-        const facultyLastDutyMap = new Map();
-        const assignmentsByGroup = {};
+        let currentDate = new Date(start);
 
-        // run a loop from start to end date
+        /** ================= DAY LOOP ================= */
         for (let dayIndex = 0; dayIndex < totalDays; dayIndex++) {
-            const currentDate = new Date(startPointer);
-            console.log(`Assigning duties for date: ${currentDate.toDateString()}`);
 
-            for (const g of groups) {
-                const hostelsForGroup = hostels.filter(h => (g.hostelName || []).includes(h.name));
-                console.log(`Group: ${g.name}, Hostels available: ${hostelsForGroup.length}`);
-                // print each hostel name
-                for (const hostel of hostelsForGroup) {
-                    console.log(`Hostel: ${hostel.name}`);
+            const dateStr = currentDate.toISOString().split('T')[0];
+
+            for (const group of groups) {
+
+                const groupHostels = (group.hostelName || [])
+                    .map(hn => hostelState.get(hn))
+                    .filter(Boolean);
+
+                if (!groupHostels.length) continue;
+
+                const facultiesForDay = pickFacultiesForGroup(group);
+                const fCount = facultiesForDay.length;
+
+                let groupEntry = response.find(g => g.groupName === group.name);
+                if (!groupEntry) {
+                    groupEntry = { groupName: group.name, assignments: [] };
+                    response.push(groupEntry);
                 }
 
-                if (!hostelsForGroup.length) continue;
-                //return
-                // return res.status(400).json({ message: `lets see till here ${g.name}` });
+                const dayAssignment = {
+                    date: dateStr,
+                    facultyAssignments: []
+                };
 
-                // Rotate hostels for fairness
-                // const hostel = hostelsForGroup[dayIndex % hostelsForGroup.length];
-
-                // // Determine room slice for the day
-                // const roomsPerDay = Math.floor((hostel.numberOfRooms || 0) / (g.numberOfFacutlyPerDay || 1));
-                // let startRoom = (dayIndex * roomsPerDay) % (hostel.numberOfRooms || 1);
-                // let endRoom = startRoom + roomsPerDay - 1;
-                // if (endRoom >= (hostel.numberOfRooms || 0)) {
-                //     endRoom = (hostel.numberOfRooms || 0) - 1;
-                // }
-
-                // // usedToday avoids assigning same person twice in the same day (as another safety)
-                // const usedToday = new Set();
-
-                // const assignedFacultyObjects = [];
-                // for (let fCount = 0; fCount < (g.numberOfFacutlyPerDay || 1); fCount++) {
-                //     let faculty = pickFacultyOfType(facultyBuckets, hostel.associatedSchools || [], 'Teaching', usedToday)
-                //         || pickFacultyOfType(facultyBuckets, hostel.nonAssociatedSchools || [], 'Teaching', usedToday)
-                //         || pickFacultyOfType(facultyBuckets, hostel.associatedSchools || [], 'NonTeaching', usedToday)
-                //         || pickFacultyOfType(facultyBuckets, hostel.nonAssociatedSchools || [], 'NonTeaching', usedToday)
-                //         || pickAnyFaculty(facultyBuckets, usedToday);
-
-                //     if (faculty) assignedFacultyObjects.push(faculty);
-                // }
-
-                // // transform to plain object for saving & excel
-                // const facultyForDoc = assignedFacultyObjects.map(f => ({
-                //     _id: f._id,
-                //     employeeCode: f.employeeCode,
-                //     title: f.title,
-                //     name: f.name,
-                //     designation: f.designation,
-                //     orgUnit: f.orgUnit,
-                //     employeeGroup: f.employeeGroup,
-                // }));
-
-                // const roomRange = `${startRoom}-${endRoom}`;
-                // const doc = {
-                //     school: facultyForDoc[0]?.orgUnit || "UNKNOWN",
-                //     date: currentDate,
-                //     group: g.name,
-                //     hostel: hostel.name,
-                //     startRoom,
-                //     endRoom,
-                //     roomRange,
-                //     faculty: facultyForDoc
-                // };
-
-                // // queue insert op
-                // bulkDutyOps.push({ insertOne: { document: doc } });
-
-                // // mark faculty lastDuty for bulk update (and this acts as storage of removed faculty)
-                // for (const f of facultyForDoc) {
-                //     facultyLastDutyMap.set(String(f._id), {
-                //         _id: f._id,
-                //         date: currentDate,
-                //         hostel: hostel.name,
-                //         roomAlloted: roomRange,
-                //         numberOfRooms: endRoom - startRoom + 1
-                //     });
-                // }
-
-                // // build assignments JSON for excel generation
-                // if (!assignmentsByGroup[g.name]) assignmentsByGroup[g.name] = [];
-                // assignmentsByGroup[g.name].push({
-                //     date: currentDate,
-                //     hostel: hostel.name,
-                //     roomRange,
-                //     faculty: facultyForDoc
-                // });
-            } // end groups
-
-            // move to next day
-            startPointer.setDate(startPointer.getDate() + 1);
-        } // end date loop
-
-        return res.status(400).json({ message: `lets see till here` });
-
-        const bulkFacultyOps = [];
-        for (const [fid, lastDuty] of facultyLastDutyMap.entries()) {
-            bulkFacultyOps.push({
-                updateOne: {
-                    filter: { _id: lastDuty._id },
-                    update: { $set: { lastDuty: { date: lastDuty.date, hostel: lastDuty.hostel, roomAlloted: lastDuty.roomAlloted, numberOfRooms: lastDuty.numberOfRooms } } }
+                /** FACULTY PAIRING LOGIC (UNCHANGED) */
+                let hostelBuckets = [];
+                if (fCount === 4) {
+                    hostelBuckets = [
+                        {
+                            faculties: facultiesForDay.slice(0, 2),
+                            hostels: groupHostels.slice(0, 2)
+                        },
+                        {
+                            faculties: facultiesForDay.slice(2, 4),
+                            hostels: groupHostels.slice(2)
+                        }
+                    ];
+                } else {
+                    hostelBuckets = [
+                        { faculties: facultiesForDay, hostels: groupHostels }
+                    ];
                 }
-            });
+
+                /** PROCESS BUCKETS */
+                for (const bucket of hostelBuckets) {
+                    for (const hostel of bucket.hostels) {
+
+                        const assignedSoFar = hostel.nextRoom - 1;
+                        const remainingRooms =
+                            hostel.numberOfRooms - assignedSoFar;
+                        const remainingDays =
+                            totalDays - dayIndex;
+
+                        if (remainingRooms <= 0 || remainingDays <= 0) continue;
+
+                        /** CORE FORMULA (UNCHANGED) */
+                        const roomsToday = Math.ceil(
+                            remainingRooms / remainingDays
+                        );
+
+                        const startRoom = hostel.nextRoom;
+                        const endRoom = Math.min(
+                            hostel.nextRoom + roomsToday - 1,
+                            hostel.numberOfRooms
+                        );
+
+                        hostel.nextRoom = endRoom + 1;
+
+                        const totalRooms = endRoom - startRoom + 1;
+                        const split = Math.ceil(
+                            totalRooms / bucket.faculties.length
+                        );
+
+                        bucket.faculties.forEach((faculty, idx) => {
+                            const fStart = startRoom + idx * split;
+                            const fEnd = Math.min(fStart + split - 1, endRoom);
+                            if (fStart > fEnd) return;
+
+                            dayAssignment.facultyAssignments.push({
+                                facultyId: faculty._id,
+                                facultyName: faculty.name,
+                                hostel: hostel.name,
+                                roomRange: `${fStart}-${fEnd}`
+                            });
+                        });
+
+                        bulkDutyOps.push({
+                            insertOne: {
+                                document: {
+                                    date: currentDate,
+                                    group: group.name,
+                                    hostel: hostel.name,
+                                    startRoom,
+                                    endRoom,
+                                    roomRange: `${startRoom}-${endRoom}`,
+                                    faculty1: bucket.faculties[0] ? {
+                                        id: bucket.faculties[0]._id,
+                                        name: bucket.faculties[0].name,
+                                        employeeGroup: bucket.faculties[0].employeeGroup
+                                    } : null,
+                                    faculty2: bucket.faculties[1] ? {
+                                        id: bucket.faculties[1]._id,
+                                        name: bucket.faculties[1].name,
+                                        employeeGroup: bucket.faculties[1].employeeGroup
+                                    } : null
+                                }
+                            }
+                        });
+                    }
+                }
+
+                if (dayAssignment.facultyAssignments.length) {
+                    groupEntry.assignments.push(dayAssignment);
+                }
+            }
+
+            currentDate.setDate(currentDate.getDate() + 1);
         }
 
-        // write in bulk (outside loops) — attach session
-        if (bulkDutyOps.length) await DutyAssignment.bulkWrite(bulkDutyOps, { session });
-        if (bulkFacultyOps.length) await Faculty.bulkWrite(bulkFacultyOps, { session });
+        if (bulkDutyOps.length) {
+            await DutyAssignment.bulkWrite(bulkDutyOps, { session });
+        }
 
         await session.commitTransaction();
         session.endSession();
 
-        // convert to Excel and send download
-        const filePath = assignmentsToExcel(assignmentsByGroup);
-        return res.download(filePath, "assignments.xlsx", (err) => {
-            // best-effort cleanup
-            try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (e) { /* ignore */ }
-            if (err) console.error("download error:", err);
-        });
+        return res.status(200).json(response);
 
     } catch (err) {
-        await session.abortTransaction().catch(() => { });
+        await session.abortTransaction();
         session.endSession();
         console.error(err);
-        return res.status(500).json({ ok: false, error: err.message || String(err) });
+        return res.status(500).json({ error: err.message });
     }
 };
 
