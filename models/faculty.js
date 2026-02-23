@@ -18,8 +18,11 @@ const facultySchema = new mongoose.Schema({
     hostel: String,
     roomAlloted: String,
     numberOfRooms: Number,
-  }
-  ,
+  },
+  lastWeekEndDuty:
+  {
+    date: Date,
+  },
   leave: [{
     startDate: { type: Date },
     endDate: { type: Date },

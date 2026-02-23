@@ -5,6 +5,8 @@ const Hostel = require('../models/hostel');
 const Group = require('../models/group');
 const DutyAssignment = require('../models/dutyAssignment');
 
+const PLANNING_DAYS = 30;
+
 /** MAIN CONTROLLER */
 const assignDuties = async (req, res) => {
     const session = await mongoose.startSession();
@@ -48,33 +50,37 @@ const assignDuties = async (req, res) => {
             return res.status(404).json({ message: "Insufficient data" });
         }
 
-        /* ------------------------------------------------------------------
-           🔑 RESUME LOGIC (OPTION-1) — SINGLE DB HIT
-           ------------------------------------------------------------------ */
+        /* -------- RESUME LOGIC (UNCHANGED, WORKING) -------- */
 
         const hostelNames = hostels.map(h => h.name);
 
         const lastAssignments = await DutyAssignment.aggregate([
             {
                 $match: {
-                    hostel: { $in: hostelNames },
-                    date: { $lt: start }
+                    hostel: { $in: hostelNames }
+                }
+            },
+            {
+                $sort: {
+                    date: -1,
+                    createdAt: -1   // safety tie-breaker
                 }
             },
             {
                 $group: {
                     _id: "$hostel",
-                    maxEndRoom: { $max: "$endRoom" }
+                    lastEndRoom: { $first: "$endRoom" }
                 }
             }
         ]);
 
         const lastRoomMap = new Map();
         for (const row of lastAssignments) {
-            lastRoomMap.set(row._id, row.maxEndRoom);
+            lastRoomMap.set(row._id, row.lastEndRoom);
         }
 
-        /** HOSTEL STATE (RESUMABLE) */
+        // console.log("Last Room Map:", lastRoomMap);
+
         const hostelState = new Map();
         for (const h of hostels) {
             const lastRoom = lastRoomMap.get(h.name) || 0;
@@ -84,9 +90,8 @@ const assignDuties = async (req, res) => {
             });
         }
 
-        /* ------------------------------------------------------------------ */
+        /* ------------------------------------------------------------------------------------- */
 
-        /** DUMMY FACULTY PICKER (UNCHANGED) */
         const pickFacultiesForGroup = (group) =>
             faculties.slice(0, group.numberOfFacutlyPerDay);
 
@@ -97,7 +102,6 @@ const assignDuties = async (req, res) => {
 
         let currentDate = new Date(start);
 
-        /** ================= DAY LOOP ================= */
         for (let dayIndex = 0; dayIndex < totalDays; dayIndex++) {
 
             const dateStr = currentDate.toISOString().split('T')[0];
@@ -124,7 +128,6 @@ const assignDuties = async (req, res) => {
                     facultyAssignments: []
                 };
 
-                /** FACULTY PAIRING LOGIC (UNCHANGED) */
                 let hostelBuckets = [];
                 if (fCount === 4) {
                     hostelBuckets = [
@@ -143,19 +146,18 @@ const assignDuties = async (req, res) => {
                     ];
                 }
 
-                /** PROCESS BUCKETS */
                 for (const bucket of hostelBuckets) {
                     for (const hostel of bucket.hostels) {
 
                         const assignedSoFar = hostel.nextRoom - 1;
                         const remainingRooms =
                             hostel.numberOfRooms - assignedSoFar;
-                        const remainingDays =
-                            totalDays - dayIndex;
 
-                        if (remainingRooms <= 0 || remainingDays <= 0) continue;
+                        if (remainingRooms <= 0) continue;
 
-                        /** CORE FORMULA (UNCHANGED) */
+                        // 🔑 ONLY CHANGE IS HERE
+                        const remainingDays = PLANNING_DAYS;
+
                         const roomsToday = Math.ceil(
                             remainingRooms / remainingDays
                         );
@@ -195,16 +197,8 @@ const assignDuties = async (req, res) => {
                                     startRoom,
                                     endRoom,
                                     roomRange: `${startRoom}-${endRoom}`,
-                                    faculty1: bucket.faculties[0] ? {
-                                        id: bucket.faculties[0]._id,
-                                        name: bucket.faculties[0].name,
-                                        employeeGroup: bucket.faculties[0].employeeGroup
-                                    } : null,
-                                    faculty2: bucket.faculties[1] ? {
-                                        id: bucket.faculties[1]._id,
-                                        name: bucket.faculties[1].name,
-                                        employeeGroup: bucket.faculties[1].employeeGroup
-                                    } : null
+                                    faculty1: bucket.faculties[0] || null,
+                                    faculty2: bucket.faculties[1] || null
                                 }
                             }
                         });

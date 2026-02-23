@@ -20,6 +20,12 @@ const GroupSchema = new mongoose.Schema({
         type: String,
         enum: ['BOYS', 'GIRLS'],
         required: true
+    },
+    school: {
+        type: String,
+        required: [true, 'Associated school is required'],
+        trim: true,
+        default: 'OTHER'
     }
 }, {
     timestamps: true
